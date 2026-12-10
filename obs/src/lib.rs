@@ -1,4 +1,3 @@
-//! An OBS source that shows the frames of a Lantern sender.
 #![cfg(windows)]
 
 mod obs;
@@ -201,12 +200,18 @@ unsafe extern "C" fn defaults(settings: *mut obs::Data) {
 unsafe extern "C" fn properties(_: *mut c_void) -> *mut obs::Properties {
     unsafe {
         let properties = obs::obs_properties_create();
-        obs::obs_properties_add_text(
+        let list = obs::obs_properties_add_list(
             properties,
             SENDER.as_ptr(),
             c"Sender".as_ptr(),
-            obs::TEXT_DEFAULT,
+            obs::COMBO_TYPE_EDITABLE,
+            obs::COMBO_FORMAT_STRING,
         );
+        for sender in lantern::senders().unwrap_or_default() {
+            if let Ok(sender) = CString::new(sender) {
+                obs::obs_property_list_add_string(list, sender.as_ptr(), sender.as_ptr());
+            }
+        }
         properties
     }
 }

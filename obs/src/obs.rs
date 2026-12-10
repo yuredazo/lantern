@@ -41,7 +41,8 @@ pub(crate) struct Texture {
 pub(crate) const SOURCE_TYPE_INPUT: u32 = 0;
 pub(crate) const SOURCE_VIDEO: u32 = 1 << 0;
 pub(crate) const SOURCE_SRGB: u32 = 1 << 15;
-pub(crate) const TEXT_DEFAULT: i32 = 0;
+pub(crate) const COMBO_TYPE_EDITABLE: i32 = 1;
+pub(crate) const COMBO_FORMAT_STRING: i32 = 3;
 pub(crate) const GS_RGBA: i32 = 3;
 pub(crate) const GS_BLEND_ONE: i32 = 1;
 pub(crate) const GS_BLEND_INVSRCALPHA: i32 = 5;
@@ -88,12 +89,18 @@ unsafe extern "C" {
         value: *const c_char,
     );
     pub(crate) fn obs_properties_create() -> *mut Properties;
-    pub(crate) fn obs_properties_add_text(
+    pub(crate) fn obs_properties_add_list(
         properties: *mut Properties,
         name: *const c_char,
         description: *const c_char,
         kind: i32,
+        format: i32,
     ) -> *mut Property;
+    pub(crate) fn obs_property_list_add_string(
+        property: *mut Property,
+        name: *const c_char,
+        value: *const c_char,
+    ) -> usize;
 
     pub(crate) fn gs_get_device_obj() -> *mut c_void;
     pub(crate) fn gs_texture_create(

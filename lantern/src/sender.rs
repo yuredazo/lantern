@@ -1,40 +1,35 @@
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::thread::JoinHandle;
+use std::sync::atomic::Ordering;
 
-use windows::Win32::Foundation::{CloseHandle, GENERIC_ALL, HANDLE};
+use windows::Win32::Foundation::GENERIC_ALL;
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_FENCE_FLAG_NONE, D3D12_HEAP_FLAG_SHARED, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT,
-    D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+    D3D12_FENCE_FLAG_SHARED, D3D12_HEAP_FLAG_SHARED, D3D12_HEAP_PROPERTIES,
+    D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
     D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS,
     D3D12_RESOURCE_STATE_COMMON, D3D12_TEXTURE_LAYOUT_UNKNOWN, ID3D12CommandQueue, ID3D12Device,
     ID3D12Fence, ID3D12Resource,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
-use windows::Win32::System::Threading::{CreateEventW, INFINITE, SetEvent, WaitForSingleObject};
 
+use crate::directory::Listing;
 use crate::{
-    Error, FORMAT, MAGIC, MAX_SIDE, Mapping, SLOTS, VERSION, checked, first_generation, latest,
-    slot_name,
+    Error, FORMAT, Header, MAGIC, MAX_SIDE, Mapping, Owned, SLOTS, VERSION, adapter_id, checked,
+    fence_name, header_name, latest, random_start, slot_name,
 };
 
 /// Publishes frames under a name for receivers in other processes.
 pub struct Sender {
     name: String,
-    mapping: Arc<Mapping>,
+    mapping: Mapping,
+    listing: Listing,
     device: ID3D12Device,
     queue: ID3D12CommandQueue,
     fence: ID3D12Fence,
+    _fence_handle: Owned,
     fenced: u64,
-    event: Arc<Owned>,
-    pending: Arc<AtomicU64>,
-    stop: Arc<AtomicBool>,
-    waiter: Option<JoinHandle<()>>,
     generation: u32,
     size: (u32, u32),
     slots: Vec<(ID3D12Resource, Owned)>,
     frame: u32,
-    submitted: u64,
 }
 
 impl Sender {
@@ -45,56 +40,49 @@ impl Sender {
         queue: &ID3D12CommandQueue,
     ) -> Result<Sender, Error> {
         let name = checked(name)?;
-        let mapping = Arc::new(Mapping::create(name)?);
+        let listing = Listing::open()?;
+        let mut locked = listing.lock()?;
+        let mapping = Mapping::create(&header_name(name), size_of::<Header>())?;
         let header = mapping.header();
+        if header.live() {
+            return Err(Error::Taken);
+        }
+        let session = random_start();
+        let fence: ID3D12Fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_SHARED) }?;
+        let fence_handle = Owned(unsafe {
+            device.CreateSharedHandle(&fence, None, GENERIC_ALL.0, &fence_name(name, session))
+        }?);
+        locked.add(name)?;
+        let (adapter_low, adapter_high) = adapter_id(unsafe { device.GetAdapterLuid() });
+        header.magic.store(0, Ordering::Release);
         header.latest.store(0, Ordering::Release);
+        for slot_fence in &header.slot_fences {
+            slot_fence.store(0, Ordering::Release);
+        }
+        header.process.store(std::process::id(), Ordering::Release);
+        header.session.store(session, Ordering::Release);
+        header.adapter_low.store(adapter_low, Ordering::Release);
+        header.adapter_high.store(adapter_high, Ordering::Release);
         header.version.store(VERSION, Ordering::Release);
         header.magic.store(MAGIC, Ordering::Release);
-        let fence: ID3D12Fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }?;
-        let event = Arc::new(Owned(unsafe { CreateEventW(None, false, false, None) }?));
-        let pending = Arc::new(AtomicU64::new(0));
-        let stop = Arc::new(AtomicBool::new(false));
-        let waiter = {
-            let (mapping, event, pending, stop) = (
-                mapping.clone(),
-                event.clone(),
-                pending.clone(),
-                stop.clone(),
-            );
-            std::thread::Builder::new()
-                .name(format!("Lantern {name}"))
-                .spawn(move || {
-                    while unsafe { WaitForSingleObject(event.0, INFINITE) }.0 == 0
-                        && !stop.load(Ordering::Acquire)
-                    {
-                        let latest = pending.load(Ordering::Acquire);
-                        mapping.header().latest.store(latest, Ordering::Release);
-                    }
-                })
-                .map_err(|error| Error::Windows(windows::core::Error::from(error)))?
-        };
+        drop(locked);
         Ok(Sender {
             name: name.to_string(),
             mapping,
+            listing,
             device: device.clone(),
             queue: queue.clone(),
             fence,
+            _fence_handle: fence_handle,
             fenced: 0,
-            event,
-            pending,
-            stop,
-            waiter: Some(waiter),
-            generation: first_generation(),
+            generation: random_start(),
             size: (0, 0),
             slots: Vec::new(),
             frame: 0,
-            submitted: 0,
         })
     }
 
-    /// Makes the slot textures for frames of this size, if they are not that size already.
-    ///
-    /// Returns true when the textures were replaced, so the caller wraps them again.
+    /// Makes the slot textures for this frame size; true means they were replaced and must be wrapped again.
     pub fn resize(&mut self, width: u32, height: u32) -> Result<bool, Error> {
         if (width, height) == self.size && !self.slots.is_empty() {
             return Ok(false);
@@ -158,51 +146,33 @@ impl Sender {
 
     /// The slot to write the next frame into, or None while the last frame is still on the GPU.
     pub fn next_slot(&self) -> Option<usize> {
-        let published = self.mapping.header().latest.load(Ordering::Acquire);
-        if self.slots.is_empty() || published != self.submitted {
+        if self.slots.is_empty() || unsafe { self.fence.GetCompletedValue() } < self.fenced {
             return None;
         }
         Some(self.frame.wrapping_add(1) as usize % SLOTS)
     }
 
-    /// Publishes the slot from `next_slot` once the GPU finishes the work already submitted to the queue.
+    /// Publishes the slot from `next_slot`; call it after submitting the work that writes it.
     pub fn sent(&mut self) -> Result<(), Error> {
+        let fenced = self.fenced + 1;
+        unsafe { self.queue.Signal(&self.fence, fenced) }?;
+        self.fenced = fenced;
         self.frame = self.frame.wrapping_add(1);
-        self.fenced += 1;
-        let next = latest(self.generation, self.frame);
-        self.pending.store(next, Ordering::Release);
-        unsafe {
-            self.queue.Signal(&self.fence, self.fenced)?;
-            self.fence.SetEventOnCompletion(self.fenced, self.event.0)?;
-        }
-        self.submitted = next;
+        let header = self.mapping.header();
+        header.slot_fences[self.frame as usize % SLOTS].store(fenced, Ordering::Release);
+        header
+            .latest
+            .store(latest(self.generation, self.frame), Ordering::Release);
         Ok(())
     }
 }
 
 impl Drop for Sender {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        unsafe {
-            let _ = SetEvent(self.event.0);
-        }
-        if let Some(waiter) = self.waiter.take() {
-            let _ = waiter.join();
-        }
+        let locked = self.listing.lock();
         self.mapping.header().magic.store(0, Ordering::Release);
-    }
-}
-
-struct Owned(HANDLE);
-
-// A kernel handle can be waited on and closed from any thread.
-unsafe impl Send for Owned {}
-unsafe impl Sync for Owned {}
-
-impl Drop for Owned {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = CloseHandle(self.0);
+        if let Ok(mut locked) = locked {
+            locked.remove(&self.name);
         }
     }
 }

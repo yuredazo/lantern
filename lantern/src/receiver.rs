@@ -1,31 +1,41 @@
+use std::sync::atomic::Ordering;
+
+use windows::Win32::Foundation::{E_ACCESSDENIED, GENERIC_ALL, WAIT_OBJECT_0};
+use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_TEXTURE2D_DESC, ID3D11Device, ID3D11Device1, ID3D11Texture2D,
+    D3D11_TEXTURE2D_DESC, ID3D11Device, ID3D11Device5, ID3D11DeviceContext4, ID3D11Fence,
+    ID3D11Texture2D,
 };
-use windows::Win32::Graphics::Dxgi::DXGI_SHARED_RESOURCE_READ;
+use windows::Win32::Graphics::Direct3D12::{D3D12CreateDevice, ID3D12Device};
+use windows::Win32::Graphics::Dxgi::{DXGI_SHARED_RESOURCE_READ, IDXGIAdapter, IDXGIDevice};
+use windows::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
 use windows::core::Interface;
 
 use crate::{
-    Error, FORMAT, MAX_SIDE, Mapping, SLOTS, checked, generation_of, read_latest, slot_name,
+    Error, FORMAT, Header, MAX_SIDE, Mapping, Owned, SLOTS, adapter_id, checked, fence_name,
+    generation_of, header_name, read_latest, slot_name,
 };
 
 /// Reads the frames of one sender into a Direct3D 11 device.
 pub struct Receiver {
     name: String,
     mapping: Mapping,
-    device: ID3D11Device1,
+    device: ID3D11Device5,
+    context: ID3D11DeviceContext4,
+    adapter: IDXGIAdapter,
+    watched: Option<(u32, Option<Owned>)>,
+    session: u32,
+    fence: Option<ID3D11Fence>,
     generation: u32,
     slots: Vec<ID3D11Texture2D>,
     size: (u32, u32),
     seen: u64,
 }
 
-/// The newest frame: a texture of `FORMAT` to copy from before the next call.
+/// The newest frame: copy from `texture` on the device's immediate context before the next call.
 pub struct Frame<'a> {
-    /// The sender's texture holding the frame.
     pub texture: &'a ID3D11Texture2D,
-    /// Width in pixels.
     pub width: u32,
-    /// Height in pixels.
     pub height: u32,
 }
 
@@ -33,22 +43,31 @@ impl Receiver {
     /// Finds the sender with this name.
     pub fn open(name: &str, device: &ID3D11Device) -> Result<Receiver, Error> {
         let name = checked(name)?;
-        let mapping = Mapping::open(name)?;
+        let mapping = Mapping::open(&header_name(name), size_of::<Header>())?;
         read_latest(mapping.header())?;
-        Ok(Receiver {
+        let adapter = unsafe { device.cast::<IDXGIDevice>()?.GetAdapter() }?;
+        let context = unsafe { device.GetImmediateContext() }?.cast()?;
+        let mut receiver = Receiver {
             name: name.to_string(),
             mapping,
             device: device.cast()?,
+            context,
+            adapter,
+            watched: None,
+            session: 0,
+            fence: None,
             generation: 0,
             slots: Vec::new(),
             size: (0, 0),
             seen: 0,
-        })
+        };
+        receiver.follow()?;
+        Ok(receiver)
     }
 
-    /// The frame published since the last call, if there is one.
+    /// The frame published since the last call, if there is one and the sender's GPU has finished it.
     pub fn frame(&mut self) -> Result<Option<Frame<'_>>, Error> {
-        let latest = read_latest(self.mapping.header())?;
+        let latest = self.follow()?;
         if latest == 0 || latest == self.seen {
             return Ok(None);
         }
@@ -58,13 +77,69 @@ impl Receiver {
             self.open_slots(generation)?;
             self.generation = generation;
         }
-        self.seen = latest;
         let slot = latest as u32 as usize % SLOTS;
+        let value = self.mapping.header().slot_fences[slot].load(Ordering::Acquire);
+        let Some(fence) = &self.fence else {
+            return Ok(None);
+        };
+        if unsafe { fence.GetCompletedValue() } < value {
+            return Ok(None);
+        }
+        unsafe { self.context.Wait(fence, value) }?;
+        self.seen = latest;
         Ok(Some(Frame {
             texture: &self.slots[slot],
             width: self.size.0,
             height: self.size.1,
         }))
+    }
+
+    fn follow(&mut self) -> Result<u64, Error> {
+        let header = self.mapping.header();
+        let latest = read_latest(header)?;
+        let process = header.process.load(Ordering::Acquire);
+        if self
+            .watched
+            .as_ref()
+            .is_none_or(|(watched, _)| *watched != process)
+        {
+            let handle = match unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, process) } {
+                Ok(handle) => Some(Owned(handle)),
+                Err(error) if error.code() == E_ACCESSDENIED => None,
+                Err(_) => return Err(Error::NotFound),
+            };
+            self.watched = Some((process, handle));
+        }
+        if let Some((_, Some(handle))) = &self.watched
+            && unsafe { WaitForSingleObject(handle.0, 0) } == WAIT_OBJECT_0
+        {
+            return Err(Error::NotFound);
+        }
+        let session = header.session.load(Ordering::Acquire);
+        if session != self.session {
+            let ours = adapter_id(unsafe { self.adapter.GetDesc() }?.AdapterLuid);
+            if header.adapter() != ours {
+                return Err(Error::OtherGpu);
+            }
+            self.fence = Some(self.open_fence(session)?);
+            self.session = session;
+            self.generation = 0;
+            self.slots.clear();
+            self.seen = 0;
+        }
+        Ok(latest)
+    }
+
+    fn open_fence(&self, session: u32) -> Result<ID3D11Fence, Error> {
+        let mut opener: Option<ID3D12Device> = None;
+        unsafe { D3D12CreateDevice(&self.adapter, D3D_FEATURE_LEVEL_11_0, &mut opener) }?;
+        let opener = opener.ok_or(Error::Format("Direct3D 12 is not available"))?;
+        let handle = Owned(unsafe {
+            opener.OpenSharedHandleByName(&fence_name(&self.name, session), GENERIC_ALL.0)
+        }?);
+        let mut fence: Option<ID3D11Fence> = None;
+        unsafe { self.device.OpenSharedFence(handle.0, &mut fence) }?;
+        fence.ok_or(Error::Format("the sender's fence did not open"))
     }
 
     fn open_slots(&mut self, generation: u32) -> Result<(), Error> {

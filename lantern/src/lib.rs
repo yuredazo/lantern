@@ -1,6 +1,7 @@
 //! Shares GPU frames between apps on one Windows PC.
 #![cfg(windows)]
 
+mod directory;
 mod receiver;
 mod sender;
 
@@ -8,13 +9,17 @@ use std::fmt;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use windows::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+use windows::Win32::Foundation::{
+    CloseHandle, E_ACCESSDENIED, HANDLE, INVALID_HANDLE_VALUE, LUID, WAIT_OBJECT_0,
+};
 use windows::Win32::System::Memory::{
-    CreateFileMappingW, FILE_MAP_ALL_ACCESS, FILE_MAP_READ, MEMORY_MAPPED_VIEW_ADDRESS,
+    CreateFileMappingW, FILE_MAP, FILE_MAP_ALL_ACCESS, FILE_MAP_READ, MEMORY_MAPPED_VIEW_ADDRESS,
     MapViewOfFile, OpenFileMappingW, PAGE_READWRITE, UnmapViewOfFile,
 };
+use windows::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
 use windows::core::HSTRING;
 
+pub use directory::senders;
 pub use receiver::{Frame, Receiver};
 pub use sender::Sender;
 
@@ -28,9 +33,12 @@ pub const MAX_NAME: usize = 64;
 /// The largest frame side, in pixels.
 pub const MAX_SIDE: u32 = 16384;
 
+/// How many senders can run at once.
+pub const MAX_SENDERS: usize = 64;
+
 const SLOTS: usize = 3;
 const MAGIC: u32 = u32::from_le_bytes(*b"LNTN");
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 
 /// Why a sender or receiver could not do its work.
 #[derive(Debug)]
@@ -39,6 +47,12 @@ pub enum Error {
     Name,
     /// No sender with this name is running.
     NotFound,
+    /// A running sender already uses this name.
+    Taken,
+    /// `MAX_SENDERS` senders are already running.
+    Full,
+    /// The sender draws on another graphics card than the receiver.
+    OtherGpu,
     /// The sender's data does not follow this version of Lantern.
     Format(&'static str),
     /// A call into Windows or Direct3D failed.
@@ -53,6 +67,9 @@ impl fmt::Display for Error {
                 "a sender name has 1 to {MAX_NAME} letters, digits, spaces, '-', '_' or '.'"
             ),
             Error::NotFound => write!(f, "no sender with that name is running"),
+            Error::Taken => write!(f, "another running app already sends under that name"),
+            Error::Full => write!(f, "{MAX_SENDERS} senders are already running"),
+            Error::OtherGpu => write!(f, "the sender draws on a different graphics card"),
             Error::Format(reason) => write!(f, "the sender's data is not valid: {reason}"),
             Error::Windows(error) => write!(f, "{error}"),
         }
@@ -72,6 +89,28 @@ struct Header {
     magic: AtomicU32,
     version: AtomicU32,
     latest: AtomicU64,
+    process: AtomicU32,
+    session: AtomicU32,
+    adapter_low: AtomicU32,
+    adapter_high: AtomicU32,
+    slot_fences: [AtomicU64; SLOTS],
+}
+
+impl Header {
+    fn adapter(&self) -> (u32, u32) {
+        (
+            self.adapter_low.load(Ordering::Acquire),
+            self.adapter_high.load(Ordering::Acquire),
+        )
+    }
+
+    fn live(&self) -> bool {
+        self.magic.load(Ordering::Acquire) == MAGIC && alive(self.process.load(Ordering::Acquire))
+    }
+}
+
+fn adapter_id(luid: LUID) -> (u32, u32) {
+    (luid.LowPart, luid.HighPart as u32)
 }
 
 fn latest(generation: u32, frame: u32) -> u64 {
@@ -98,62 +137,84 @@ fn slot_name(name: &str, generation: u32, slot: usize) -> HSTRING {
     HSTRING::from(format!("Local\\Lantern.{name}.{generation}.{slot}"))
 }
 
-fn first_generation() -> u32 {
+fn fence_name(name: &str, session: u32) -> HSTRING {
+    HSTRING::from(format!("Local\\Lantern.{name}.{session}.fence"))
+}
+
+fn random_start() -> u32 {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |since| since.subsec_nanos());
     nanos | 1
 }
 
+fn alive(process: u32) -> bool {
+    if process == 0 {
+        return false;
+    }
+    match unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, process) } {
+        Ok(handle) => {
+            let handle = Owned(handle);
+            let waited = unsafe { WaitForSingleObject(handle.0, 0) };
+            waited != WAIT_OBJECT_0
+        }
+        Err(error) => error.code() == E_ACCESSDENIED,
+    }
+}
+
+struct Owned(HANDLE);
+
+// A kernel handle can be waited on and closed from any thread.
+unsafe impl Send for Owned {}
+unsafe impl Sync for Owned {}
+
+impl Drop for Owned {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
 struct Mapping {
-    handle: HANDLE,
+    _handle: Owned,
     view: MEMORY_MAPPED_VIEW_ADDRESS,
 }
 
-// The view is only read and written through atomics.
+// The views are only changed through atomics or under the sender list's lock.
 unsafe impl Send for Mapping {}
 unsafe impl Sync for Mapping {}
 
 impl Mapping {
-    fn create(name: &str) -> Result<Mapping, Error> {
-        let size = size_of::<Header>() as u32;
+    fn create(name: &HSTRING, size: usize) -> Result<Mapping, Error> {
         let handle = unsafe {
             CreateFileMappingW(
                 INVALID_HANDLE_VALUE,
                 None,
                 PAGE_READWRITE,
                 0,
-                size,
-                &header_name(name),
+                size as u32,
+                name,
             )
         }?;
-        Mapping::map(handle, FILE_MAP_ALL_ACCESS.0)
+        Mapping::map(Owned(handle), FILE_MAP_ALL_ACCESS, size)
     }
 
-    fn open(name: &str) -> Result<Mapping, Error> {
-        let handle = unsafe { OpenFileMappingW(FILE_MAP_READ.0, false, &header_name(name)) }
+    fn open(name: &HSTRING, size: usize) -> Result<Mapping, Error> {
+        let handle = unsafe { OpenFileMappingW(FILE_MAP_READ.0, false, name) }
             .map_err(|_| Error::NotFound)?;
-        Mapping::map(handle, FILE_MAP_READ.0)
+        Mapping::map(Owned(handle), FILE_MAP_READ, size)
     }
 
-    fn map(handle: HANDLE, access: u32) -> Result<Mapping, Error> {
-        let view = unsafe {
-            MapViewOfFile(
-                handle,
-                windows::Win32::System::Memory::FILE_MAP(access),
-                0,
-                0,
-                size_of::<Header>(),
-            )
-        };
+    fn map(handle: Owned, access: FILE_MAP, size: usize) -> Result<Mapping, Error> {
+        let view = unsafe { MapViewOfFile(handle.0, access, 0, 0, size) };
         if view.Value.is_null() {
-            let error = windows::core::Error::from_thread();
-            unsafe {
-                let _ = CloseHandle(handle);
-            }
-            return Err(error.into());
+            return Err(windows::core::Error::from_thread().into());
         }
-        Ok(Mapping { handle, view })
+        Ok(Mapping {
+            _handle: handle,
+            view,
+        })
     }
 
     fn header(&self) -> &Header {
@@ -165,7 +226,6 @@ impl Drop for Mapping {
     fn drop(&mut self) {
         unsafe {
             let _ = UnmapViewOfFile(self.view);
-            let _ = CloseHandle(self.handle);
         }
     }
 }
@@ -202,5 +262,18 @@ mod tests {
         let packed = latest(0xDEAD_BEEF, 7);
         assert_eq!(generation_of(packed), 0xDEAD_BEEF);
         assert_eq!(packed as u32, 7);
+    }
+
+    #[test]
+    fn a_process_that_exited_is_not_alive() {
+        let mut child = std::process::Command::new("cmd")
+            .args(["/C", "exit"])
+            .spawn()
+            .unwrap();
+        let process = child.id();
+        child.wait().unwrap();
+        assert!(!alive(process));
+        assert!(alive(std::process::id()));
+        assert!(!alive(0));
     }
 }
