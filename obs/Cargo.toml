@@ -1,0 +1,15 @@
+[package]
+name = "lantern-obs"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[lints]
+workspace = true
+
+[target.'cfg(windows)'.dependencies]
+lantern.workspace = true
+windows = { workspace = true, features = ["Win32_Graphics_Direct3D11"] }

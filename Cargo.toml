@@ -1,0 +1,20 @@
+[workspace]
+resolver = "3"
+members = ["lantern", "obs"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace.dependencies]
+windows = "0.62.2"
+
+lantern = { path = "lantern" }
+
+[workspace.lints.rust]
+unreachable_pub = "warn"
+
+[workspace.lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
