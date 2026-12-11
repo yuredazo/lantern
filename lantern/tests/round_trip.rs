@@ -13,9 +13,9 @@ use windows::Win32::Graphics::Direct3D11::{
 };
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_QUEUE_DESC, D3D12_DESCRIPTOR_HEAP_DESC,
-    D3D12_DESCRIPTOR_HEAP_TYPE_RTV, D3D12CreateDevice, ID3D12CommandAllocator, ID3D12CommandList,
-    ID3D12CommandQueue, ID3D12DescriptorHeap, ID3D12Device, ID3D12GraphicsCommandList,
-    ID3D12Resource,
+    D3D12_DESCRIPTOR_HEAP_TYPE_RTV, D3D12_FENCE_FLAG_NONE, D3D12CreateDevice,
+    ID3D12CommandAllocator, ID3D12CommandList, ID3D12CommandQueue, ID3D12DescriptorHeap,
+    ID3D12Device, ID3D12Fence, ID3D12GraphicsCommandList, ID3D12Resource,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 use windows::core::Interface;
@@ -198,6 +198,35 @@ fn a_frame_crosses_from_direct3d_12_to_11_with_its_alpha() {
 
     drop(sender);
     assert!(matches!(receiver.frame(), Err(Error::NotFound)));
+}
+
+#[test]
+fn the_sender_writes_ahead_while_earlier_frames_are_on_the_gpu() {
+    let gpu = Gpu12::new();
+    let mut sender = Sender::new("Lantern test write ahead", &gpu.device, &gpu.queue).unwrap();
+    sender.resize(8, 8).unwrap();
+    let gate: ID3D12Fence = unsafe { gpu.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+    unsafe { gpu.queue.Wait(&gate, 1) }.unwrap();
+
+    let mut written = Vec::new();
+    for _ in 0..3 {
+        let slot = sender
+            .next_slot()
+            .expect("a free slot while earlier frames wait on the GPU");
+        gpu.clear(sender.textures().nth(slot).unwrap(), [0., 0., 0., 1.]);
+        sender.sent().unwrap();
+        written.push(slot);
+    }
+    written.sort_unstable();
+    assert_eq!(written, [0, 1, 2]);
+    assert_eq!(sender.next_slot(), None);
+
+    unsafe { gate.Signal(1) }.unwrap();
+    let deadline = Instant::now() + WAIT;
+    while sender.next_slot().is_none() {
+        assert!(Instant::now() < deadline, "the slot never came free");
+        std::thread::sleep(Duration::from_millis(1));
+    }
 }
 
 #[test]

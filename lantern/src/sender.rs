@@ -26,6 +26,7 @@ pub struct Sender {
     fence: ID3D12Fence,
     _fence_handle: Owned,
     fenced: u64,
+    slot_fenced: [u64; SLOTS],
     generation: u32,
     size: (u32, u32),
     slots: Vec<(ID3D12Resource, Owned)>,
@@ -75,6 +76,7 @@ impl Sender {
             fence,
             _fence_handle: fence_handle,
             fenced: 0,
+            slot_fenced: [0; SLOTS],
             generation: random_start(),
             size: (0, 0),
             slots: Vec::new(),
@@ -144,12 +146,15 @@ impl Sender {
         self.slots.iter().map(|(resource, _)| resource)
     }
 
-    /// The slot to write the next frame into, or None while the last frame is still on the GPU.
+    /// The slot to write the next frame into, or None while that slot's last frame is still on the GPU.
     pub fn next_slot(&self) -> Option<usize> {
-        if self.slots.is_empty() || unsafe { self.fence.GetCompletedValue() } < self.fenced {
+        let slot = self.frame.wrapping_add(1) as usize % SLOTS;
+        if self.slots.is_empty()
+            || unsafe { self.fence.GetCompletedValue() } < self.slot_fenced[slot]
+        {
             return None;
         }
-        Some(self.frame.wrapping_add(1) as usize % SLOTS)
+        Some(slot)
     }
 
     /// Publishes the slot from `next_slot`; call it after submitting the work that writes it.
@@ -158,8 +163,10 @@ impl Sender {
         unsafe { self.queue.Signal(&self.fence, fenced) }?;
         self.fenced = fenced;
         self.frame = self.frame.wrapping_add(1);
+        let slot = self.frame as usize % SLOTS;
+        self.slot_fenced[slot] = fenced;
         let header = self.mapping.header();
-        header.slot_fences[self.frame as usize % SLOTS].store(fenced, Ordering::Release);
+        header.slot_fences[slot].store(fenced, Ordering::Release);
         header
             .latest
             .store(latest(self.generation, self.frame), Ordering::Release);

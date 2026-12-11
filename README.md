@@ -36,7 +36,7 @@ A sender works on the Direct3D 12 device and queue that draw its frames:
 
 1. `Sender::new(name, &device, &queue)` claims the name. It fails with `Error::Taken` while another running sender has it.
 2. `resize(width, height)` makes the shared textures. When it returns `true`, wrap `textures()` again in your renderer.
-3. Each frame, `next_slot()` gives the texture to write, or `None` while the last frame is still on the GPU. Write the frame into that texture, submit the work to the queue, then call `sent()`.
+3. Each frame, `next_slot()` gives the texture to write, or `None` while that texture's last frame is still on the GPU. Write the frame into that texture, submit the work to the queue, then call `sent()`.
 
 A receiver works on a Direct3D 11 device:
 
