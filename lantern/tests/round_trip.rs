@@ -230,6 +230,45 @@ fn the_sender_writes_ahead_while_earlier_frames_are_on_the_gpu() {
 }
 
 #[test]
+fn the_frame_before_one_still_on_the_gpu_is_shown() {
+    let gpu = Gpu12::new();
+    let mut sender = Sender::new("Lantern test late frame", &gpu.device, &gpu.queue).unwrap();
+    sender.resize(8, 8).unwrap();
+    let (device, context) = gpu11();
+    let mut receiver = Receiver::open("Lantern test late frame", &device).unwrap();
+    send(&gpu, &mut sender, [0., 1., 0., 1.]);
+    assert_eq!(
+        receive(&mut receiver, &device, &context),
+        (8, 8, [0, 255, 0, 255])
+    );
+
+    send(&gpu, &mut sender, [1., 0., 0., 1.]);
+    let done: ID3D12Fence = unsafe { gpu.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+    unsafe { gpu.queue.Signal(&done, 1) }.unwrap();
+    let deadline = Instant::now() + WAIT;
+    while unsafe { done.GetCompletedValue() } < 1 {
+        assert!(Instant::now() < deadline, "the red frame never finished");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let gate: ID3D12Fence = unsafe { gpu.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+    unsafe { gpu.queue.Wait(&gate, 1) }.unwrap();
+    send(&gpu, &mut sender, [0., 0., 1., 1.]);
+
+    assert_eq!(
+        receive(&mut receiver, &device, &context),
+        (8, 8, [255, 0, 0, 255])
+    );
+    assert!(receiver.frame().unwrap().is_none());
+    assert_eq!(receiver.late(), 1);
+
+    unsafe { gate.Signal(1) }.unwrap();
+    assert_eq!(
+        receive(&mut receiver, &device, &context),
+        (8, 8, [0, 0, 255, 255])
+    );
+}
+
+#[test]
 fn a_missing_or_badly_named_sender_is_refused() {
     let (device, _) = gpu11();
     assert!(matches!(

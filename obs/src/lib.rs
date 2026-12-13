@@ -13,6 +13,7 @@ use windows::core::Interface;
 const SENDER: &CStr = c"sender";
 const DEFAULT_SENDER: &CStr = c"Amayadori";
 const RETRY_SECONDS: f32 = 1.;
+const LATE_REPORT_SECONDS: f32 = 60.;
 
 static MODULE: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
 
@@ -63,6 +64,8 @@ struct Shown {
     size: (u32, u32),
     retry_in: f32,
     complaint: Option<String>,
+    report_in: f32,
+    late_reported: u64,
 }
 
 impl Shown {
@@ -78,6 +81,7 @@ impl Shown {
             match Receiver::open(&self.sender, &device) {
                 Ok(receiver) => {
                     self.receiver = Some(receiver);
+                    self.late_reported = 0;
                     self.complaint = None;
                 }
                 Err(error) => {
@@ -111,6 +115,24 @@ impl Shown {
                 self.release();
                 self.complain(&error);
             }
+        }
+    }
+
+    fn report_late(&mut self) {
+        let Some(receiver) = &self.receiver else {
+            return;
+        };
+        let late = receiver.late() - self.late_reported;
+        if late == 0 {
+            return;
+        }
+        self.late_reported += late;
+        let report = format!(
+            "Lantern source '{}': {late} times in the last minute no new frame was finished in time",
+            self.sender
+        );
+        if let Ok(text) = CString::new(report) {
+            unsafe { obs::blog(obs::LOG_INFO, c"%s".as_ptr(), text.as_ptr()) };
         }
     }
 
@@ -173,6 +195,8 @@ unsafe extern "C" fn create(settings: *mut obs::Data, _: *mut obs::Source) -> *m
         size: (0, 0),
         retry_in: 0.,
         complaint: None,
+        report_in: LATE_REPORT_SECONDS,
+        late_reported: 0,
     }))
     .cast()
 }
@@ -230,6 +254,11 @@ unsafe extern "C" fn update(data: *mut c_void, settings: *mut obs::Data) {
 unsafe extern "C" fn tick(data: *mut c_void, seconds: f32) {
     let shown = unsafe { &mut *data.cast::<Shown>() };
     shown.retry_in -= seconds;
+    shown.report_in -= seconds;
+    if shown.report_in <= 0. {
+        shown.report_in = LATE_REPORT_SECONDS;
+        shown.report_late();
+    }
 }
 
 unsafe extern "C" fn render(data: *mut c_void, effect: *mut obs::Effect) {

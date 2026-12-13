@@ -47,6 +47,7 @@ pub(crate) const GS_RGBA: i32 = 3;
 pub(crate) const GS_BLEND_ONE: i32 = 1;
 pub(crate) const GS_BLEND_INVSRCALPHA: i32 = 5;
 pub(crate) const LOG_WARNING: i32 = 200;
+pub(crate) const LOG_INFO: i32 = 300;
 
 pub(crate) const fn api_version(major: u32, minor: u32, patch: u32) -> u32 {
     (major << 24) | (minor << 16) | patch

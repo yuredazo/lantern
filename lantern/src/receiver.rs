@@ -30,6 +30,8 @@ pub struct Receiver {
     slots: Vec<ID3D11Texture2D>,
     size: (u32, u32),
     seen: u64,
+    first: u64,
+    late: u64,
 }
 
 /// The newest frame: copy from `texture` on the device's immediate context before the next call.
@@ -60,12 +62,14 @@ impl Receiver {
             slots: Vec::new(),
             size: (0, 0),
             seen: 0,
+            first: 0,
+            late: 0,
         };
         receiver.follow()?;
         Ok(receiver)
     }
 
-    /// The frame published since the last call, if there is one and the sender's GPU has finished it.
+    /// The newest frame published since the last call that the sender's GPU has finished, if there is one.
     pub fn frame(&mut self) -> Result<Option<Frame<'_>>, Error> {
         let latest = self.follow()?;
         if latest == 0 || latest == self.seen {
@@ -76,22 +80,43 @@ impl Receiver {
             self.slots.clear();
             self.open_slots(generation)?;
             self.generation = generation;
+            self.first = latest;
         }
-        let slot = latest as u32 as usize % SLOTS;
-        let value = self.mapping.header().slot_fences[slot].load(Ordering::Acquire);
         let Some(fence) = &self.fence else {
             return Ok(None);
         };
-        if unsafe { fence.GetCompletedValue() } < value {
-            return Ok(None);
-        }
+        let completed = unsafe { fence.GetCompletedValue() };
+        let fences = &self.mapping.header().slot_fences;
+        let value = fences[slot_of(latest)].load(Ordering::Acquire);
+        let (shown, value) = if completed >= value {
+            (latest, value)
+        } else {
+            // Without this a receiver polling in step with the sender can miss every frame: the newest is
+            // always still on the GPU. The one before it stays in its slot for two more frames.
+            let previous = latest - 1;
+            let before = fences[slot_of(previous)].load(Ordering::Acquire);
+            if previous < self.first
+                || previous <= self.seen
+                || before + 1 != value
+                || completed < before
+            {
+                self.late += 1;
+                return Ok(None);
+            }
+            (previous, before)
+        };
         unsafe { self.context.Wait(fence, value) }?;
-        self.seen = latest;
+        self.seen = shown;
         Ok(Some(Frame {
-            texture: &self.slots[slot],
+            texture: &self.slots[slot_of(shown)],
             width: self.size.0,
             height: self.size.1,
         }))
+    }
+
+    /// How many calls to `frame` found a newer frame than the last one returned but none the GPU had finished.
+    pub fn late(&self) -> u64 {
+        self.late
     }
 
     fn follow(&mut self) -> Result<u64, Error> {
@@ -169,4 +194,8 @@ impl Receiver {
         self.size = size.unwrap_or_default();
         Ok(())
     }
+}
+
+fn slot_of(latest: u64) -> usize {
+    latest as u32 as usize % SLOTS
 }
